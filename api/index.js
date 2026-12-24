@@ -1,95 +1,145 @@
+const UPSTREAMS = {
+  scratch: "https://api.scratch.mit.edu",
+  site: "https://scratch.mit.edu",
+  projects: "https://projects.scratch.mit.edu",
+  cloud: "https://clouddata.scratch.mit.edu",
+  uploads: "https://uploads.scratch.mit.edu",
+};
 
-const STUDIO_ID = "52118039";
-
+const CORS_ORIGIN = process.env.ALLOWED_ORIGIN || "*";
 const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Origin": CORS_ORIGIN,
   "Access-Control-Allow-Methods": "GET, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type",
-  "Content-Type": "application/json; charset=utf-8"
+  "Access-Control-Max-Age": "86400",
+  "Vary": "Origin",
 };
+
+function json(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      ...corsHeaders,
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...extraHeaders,
+    },
+  });
+}
+
+function resolveTarget(path) {
+  // Default: api.scratch.mit.edu
+  let hostKey = "scratch";
+  let upstreamPath = path;
+
+  const prefixes = [
+    ["_site/", "site"],
+    ["_projects/", "projects"],
+    ["_cloud/", "cloud"],
+    ["_uploads/", "uploads"],
+  ];
+
+  for (const [prefix, key] of prefixes) {
+    if (path.startsWith(prefix)) {
+      hostKey = key;
+      upstreamPath = path.slice(prefix.length);
+      break;
+    }
+  }
+
+  if (!upstreamPath || upstreamPath.length > 1800) return null;
+  if (upstreamPath.startsWith("/") || upstreamPath.includes("\\") ||
+      upstreamPath.split("/").some(part => part === "." || part === "..")) {
+    return null;
+  }
+
+  // Avoid forwarding endpoints that are account/session-specific.
+  const lowerPath = upstreamPath.toLowerCase();
+  if (/(^|\/)(session|messages)(\/|$)/.test(lowerPath) ||
+      lowerPath.includes("login") || lowerPath.includes("logout")) {
+    return "blocked";
+  }
+
+  return new URL(upstreamPath, UPSTREAMS[hostKey] + "/");
+}
 
 export default {
   async fetch(request) {
-    const url = new URL(request.url);
+    const requestUrl = new URL(request.url);
 
     if (request.method === "OPTIONS") {
-      return new Response(null, {
-        status: 204,
-        headers: corsHeaders
-      });
+      return new Response(null, { status: 204, headers: corsHeaders });
     }
 
     if (request.method !== "GET") {
-      return json({ error: "Method not allowed" }, 405);
+      return json({ error: "Method not allowed", allowed: ["GET", "OPTIONS"] }, 405);
     }
 
-    let upstream;
+    // vercel.json rewrites /api/<path> to /api?path=<path>
+    const path = requestUrl.searchParams.get("path") || "";
 
-    const studioMatch = url.pathname.match(
-      /^\/api\/studios\/(\d+)\/(managers|curators)$/
-    );
-
-    const userMatch = url.pathname.match(
-      /^\/api\/users\/([a-zA-Z0-9_-]+)$/
-    );
-
-    if (studioMatch && studioMatch[1] === STUDIO_ID) {
-      const role = studioMatch[2];
-
-      const limit = Math.min(
-        Math.max(Number(url.searchParams.get("limit") || 40), 1),
-        40
-      );
-
-      const offset = Math.max(
-        Number(url.searchParams.get("offset") || 0),
-        0
-      );
-
-      upstream =
-        `https://api.scratch.mit.edu/studios/${STUDIO_ID}/${role}` +
-        `?limit=${limit}&offset=${offset}`;
-
-    } else if (userMatch) {
-      const username = encodeURIComponent(userMatch[1]);
-
-      upstream =
-        `https://api.scratch.mit.edu/users/${username}`;
-
-    } else {
-      return json({ error: "Not found" }, 404);
+    if (!path) {
+      return json({
+        name: "Scratch API Proxy",
+        status: "ok",
+        usage: {
+          scratchApi: "/api/studios/52118039/managers?limit=40&offset=0",
+          scratchSite: "/api/_site/site-api/comments/user/griffpatch/?page=1",
+          projects: "/api/_projects/PROJECT_ID?token=",
+          cloud: "/api/_cloud/logs?projectid=PROJECT_ID",
+          uploads: "/api/_uploads/projects/thumbnails/PROJECT_ID.png",
+        },
+        note: "GET-only proxy. No cookies or login credentials are forwarded.",
+      });
     }
+
+    const target = resolveTarget(path);
+    if (target === "blocked") {
+      return json({ error: "This account/session-specific endpoint is not available through this public proxy." }, 403);
+    }
+    if (!target) {
+      return json({ error: "Invalid or unsupported path." }, 400);
+    }
+
+    // Preserve the caller's query parameters, excluding the internal rewrite parameter.
+    for (const [key, value] of requestUrl.searchParams.entries()) {
+      if (key !== "path") target.searchParams.append(key, value);
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
 
     try {
-      const response = await fetch(upstream, {
+      const upstreamResponse = await fetch(target, {
+        method: "GET",
         headers: {
-          "Accept": "application/json",
-          "User-Agent": "StudioMembers/1.0"
-        }
+          "Accept": request.headers.get("Accept") || "application/json, text/plain, */*",
+          "User-Agent": "Scratch-API-Proxy/1.0",
+        },
+        redirect: "follow",
+        signal: controller.signal,
       });
 
-      const body = await response.text();
+      const body = await upstreamResponse.arrayBuffer();
+      const contentType = upstreamResponse.headers.get("content-type") || "application/octet-stream";
 
       return new Response(body, {
-        status: response.status,
+        status: upstreamResponse.status,
         headers: {
           ...corsHeaders,
-          "Cache-Control": "public, max-age=60"
-        }
+          "Content-Type": contentType,
+          "Cache-Control": "public, max-age=30, s-maxage=60",
+          "X-Proxy-Upstream-Status": String(upstreamResponse.status),
+        },
       });
-
     } catch (error) {
+      const timedOut = error?.name === "AbortError";
       return json({
-        error: "Scratch API connection failed",
-        message: error.message
+        error: timedOut ? "Scratch API request timed out." : "Could not connect to Scratch API.",
+        message: error?.message || String(error),
       }, 502);
+    } finally {
+      clearTimeout(timeout);
     }
-  }
+  },
 };
-
-function json(data, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: corsHeaders
-  });
-}
