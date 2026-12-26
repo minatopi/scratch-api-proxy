@@ -1,3 +1,5 @@
+﻿import { studioStats } from "../stats.js";
+
 const UPSTREAMS = {
   scratch: "https://api.scratch.mit.edu",
   site: "https://scratch.mit.edu",
@@ -93,6 +95,12 @@ export default {
       });
     }
 
+    if (path === "stats") {
+      const data = await studioStats();
+      return json(data, 200, Object.values(data).includes(null) ? {} : {
+        "Cache-Control": "public, max-age=0, s-maxage=120",
+      });
+    }
     const target = resolveTarget(path);
     if (target === "blocked") {
       return json({ error: "This account/session-specific endpoint is not available through this public proxy." }, 403);

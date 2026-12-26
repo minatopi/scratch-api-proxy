@@ -74,3 +74,10 @@ Use the exact origin (scheme + hostname, no trailing path). If the frontend is o
 - No cookies or authentication headers are forwarded.
 - Session/login/message endpoints are blocked.
 - This is a public proxy; use it only for public Scratch data and avoid excessive polling.
+
+## ぜろばんちの統計
+
+トップページと GET /api/stats でスタジオ 52170064 の統計を確認できます。
+comments は親コメント数、commentsWithReplies は各親の reply_count を加えた合計です。
+正常時は CDN で120秒キャッシュします。取得失敗時は該当値が null になります。
+親コメントが8,000件以上の場合や24秒以内に集計できない場合、途中の合計は表示しません。
